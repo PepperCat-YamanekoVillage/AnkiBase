@@ -120,7 +120,12 @@ class AnkiConfigurator:
             import pickle
 
             # Access database directly from Docker volume
-            db_path = f"/var/lib/docker/volumes/{self.volume_name}/_data/prefs21.db"
+            import os
+            if os.getenv("RUNNING_IN_DOCKER") == "true":
+                mount_path = os.getenv("ANKI_DATA_MOUNT_PATH", "/anki-data")
+                db_path = os.path.join(mount_path, "prefs21.db")
+            else:
+                db_path = f"/var/lib/docker/volumes/{self.volume_name}/_data/prefs21.db"
 
             conn = sqlite3.connect(db_path)
             cursor = conn.cursor()
@@ -169,28 +174,44 @@ class AnkiConfigurator:
         """
         try:
             import time
+            import os
 
             print(f"Restarting container {self.container_name}...")
 
-            # Restart the container
-            restart_result = subprocess.run(
-                ["docker", "restart", self.container_name],
-                capture_output=True,
-                text=True,
-                timeout=30
-            )
+            # Check if docker daemon is available
+            docker_available = False
+            try:
+                import shutil
+                if shutil.which("docker"):
+                    r = subprocess.run(["docker", "info"], capture_output=True, timeout=2)
+                    docker_available = (r.returncode == 0)
+            except Exception:
+                pass
 
-            if restart_result.returncode != 0:
-                print(f"Failed to restart container: {restart_result.stderr}")
-                return False
+            if docker_available:
+                # Restart the container
+                restart_result = subprocess.run(
+                    ["docker", "restart", self.container_name],
+                    capture_output=True,
+                    text=True,
+                    timeout=30
+                )
+
+                if restart_result.returncode != 0:
+                    print(f"Failed to restart container: {restart_result.stderr}")
+                    return False
+            else:
+                print("Docker daemon not available inside container. Skipping docker restart.")
 
             # Wait for AnkiConnect to be ready
             print(f"Waiting for AnkiConnect to be ready...")
+            host = self.container_name if os.getenv("RUNNING_IN_DOCKER") == "true" else "localhost"
+            url = f"http://{host}:8765"
             for i in range(30):  # Wait up to 30 seconds
                 time.sleep(1)
                 try:
                     check_result = subprocess.run(
-                        ["curl", "-s", "http://localhost:8765", "-d", '{"action": "version", "version": 6}'],
+                        ["curl", "-s", url, "-d", '{"action": "version", "version": 6}'],
                         capture_output=True,
                         text=True,
                         timeout=2
@@ -220,7 +241,12 @@ class AnkiConfigurator:
             import pickle
 
             # Access database directly from Docker volume on host
-            db_path = f"/var/lib/docker/volumes/{self.volume_name}/_data/prefs21.db"
+            import os
+            if os.getenv("RUNNING_IN_DOCKER") == "true":
+                mount_path = os.getenv("ANKI_DATA_MOUNT_PATH", "/anki-data")
+                db_path = os.path.join(mount_path, "prefs21.db")
+            else:
+                db_path = f"/var/lib/docker/volumes/{self.volume_name}/_data/prefs21.db"
 
             conn = sqlite3.connect(db_path)
             cursor = conn.cursor()
@@ -267,7 +293,12 @@ class AnkiConfigurator:
             import pickle
 
             # Access database directly from Docker volume on host
-            db_path = f"/var/lib/docker/volumes/{self.volume_name}/_data/prefs21.db"
+            import os
+            if os.getenv("RUNNING_IN_DOCKER") == "true":
+                mount_path = os.getenv("ANKI_DATA_MOUNT_PATH", "/anki-data")
+                db_path = os.path.join(mount_path, "prefs21.db")
+            else:
+                db_path = f"/var/lib/docker/volumes/{self.volume_name}/_data/prefs21.db"
 
             conn = sqlite3.connect(db_path)
             cursor = conn.cursor()

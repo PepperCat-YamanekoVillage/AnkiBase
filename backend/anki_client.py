@@ -75,15 +75,29 @@ class AnkiConnectClient:
 
         Includes both new cards and cards due for review (includes subdecks).
         """
-        # Get all cards that should be studied (new + due)
-        # Note: deck:X includes X and all subdecks like X::Y
-        all_card_ids = await self.request("findCards", query=f'deck:"{deck}" (is:new OR is:due)')
+        # Find cards in priority order
+        learn_ids = await self.request("findCards", query=f'deck:"{deck}" is:learn')
+        day_learn_ids = await self.request("findCards", query=f'deck:"{deck}" queue:3')
 
-        if not all_card_ids:
+        # For reviews and new cards, we cap the initial search results we fetch info for
+        # to avoid huge latency on large decks, while still getting enough candidates to sort.
+        max_candidates = max(limit * 2, 100) if limit else 500
+
+        review_ids = await self.request("findCards", query=f'deck:"{deck}" is:due -is:learn')
+        new_ids = await self.request("findCards", query=f'deck:"{deck}" is:new')
+
+        # Combine IDs to inspect
+        candidate_ids = []
+        candidate_ids.extend(learn_ids)
+        candidate_ids.extend(day_learn_ids)
+        candidate_ids.extend(review_ids[:max_candidates])
+        candidate_ids.extend(new_ids[:max_candidates])
+
+        if not candidate_ids:
             return []
 
-        # Get card info to sort by scheduler priority
-        cards_info = await self.get_cards_info(all_card_ids)
+        # Get card info only for the candidates
+        cards_info = await self.get_cards_info(candidate_ids)
 
         # Sort by scheduler priority:
         # 1. Learning cards (queue=1) - sorted by due (timestamp)

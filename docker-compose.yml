@@ -1,4 +1,43 @@
 services:
+  ankibase:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ankibase
+    restart: unless-stopped
+    ports:
+      # Change the host port (left side) if 8000 is already in use
+      - "${APP_PORT:-8000}:8000"
+    environment:
+      - RUNNING_IN_DOCKER=true
+      - ANKI_DATA_MOUNT_PATH=/anki-data
+      - ANKIBASE_DB_PATH=/app/data/ankibase.db
+      - ANKIBASE_DATA_DIR=/app/data
+      - APP_PORT=8000
+      - ANKICONNECT_URL=http://headless-anki:8765
+
+      # --- App Configuration (Modify directly here or via env/dotenv) ---
+      # CORS settings - comma-separated list of allowed origins on the host
+      - CORS_ORIGINS=${CORS_ORIGINS:-*}
+      # Secret key for session encryption (change to a random string)
+      - APP_SECRET_KEY=${APP_SECRET_KEY:-change_this_to_a_random_string}
+      # Encryption key for storing sync credentials (change to a random string/Fernet key)
+      - ANKIWEB_ENCRYPTION_KEY=${ANKIWEB_ENCRYPTION_KEY:-change_this_to_a_fernet_encryption_key}
+
+      # --- API Keys for AI Stories (Optional) ---
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - MISTRAL_API_KEY=${MISTRAL_API_KEY:-}
+    volumes:
+      - anki-data:/anki-data
+      - ankibase-data:/app/data
+      - ./anki-export:/export
+    depends_on:
+      - anki
+
   anki:
     image: thisisnttheway/headless-anki:latest
     container_name: headless-anki
@@ -10,10 +49,10 @@ services:
       - anki-data:/data
       - ./anki-export:/export
     ports:
-      - "127.0.0.1:8765:8765"  # AnkiConnect - only accessible locally
-      - "0.0.0.0:5900:5900"    # VNC - exposed for Guacamole access
+      - "5900:5900" # VNC
+      - "8765:8765" # AnkiConnect (accessible internally via docker network, optionally exposed to host)
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8765"]
+      test: [ "CMD", "curl", "-f", "http://localhost:8765" ]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -21,3 +60,4 @@ services:
 
 volumes:
   anki-data:
+  ankibase-data:

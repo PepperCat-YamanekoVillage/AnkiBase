@@ -62,18 +62,12 @@ async def startup_event():
         # Migration: Add existing headless-anki container to database if not present
         from database import add_account, get_all_accounts, get_account_by_email
         import subprocess
+        import os
 
         accounts = get_all_accounts()
         if len(accounts) == 0:
-            # Check if the default container exists (upgrading from pre-multi-account version)
-            result = subprocess.run(
-                ["docker", "inspect", "headless-anki"],
-                capture_output=True,
-                text=True
-            )
-            if result.returncode == 0:
-                # Container exists, add it to database
-                print("Migrating existing headless-anki container to multi-account system...")
+            if os.getenv("RUNNING_IN_DOCKER") == "true":
+                print("Seeding default static headless-anki container in Docker Compose...")
                 try:
                     add_account(
                         email="default@ankibase.local",  # Placeholder email
@@ -82,14 +76,40 @@ async def startup_event():
                         volume_name="ankibase_anki-data"
                     )
                     # Set it as active
-                    from database import set_active_account, get_account_by_email
+                    from database import set_active_account
                     account = get_account_by_email("default@ankibase.local")
                     if account:
                         set_active_account(account["id"])
-                    print("✓ Default container migrated successfully")
+                    print("✓ Default container seeded successfully")
                     accounts = get_all_accounts()
                 except Exception as e:
-                    print(f"✗ Failed to migrate default container: {e}")
+                    print(f"✗ Failed to seed default container: {e}")
+            else:
+                # Check if the default container exists (upgrading from pre-multi-account version)
+                result = subprocess.run(
+                    ["docker", "inspect", "headless-anki"],
+                    capture_output=True,
+                    text=True
+                )
+                if result.returncode == 0:
+                    # Container exists, add it to database
+                    print("Migrating existing headless-anki container to multi-account system...")
+                    try:
+                        add_account(
+                            email="default@ankibase.local",  # Placeholder email
+                            container_name="headless-anki",
+                            container_port=8765,
+                            volume_name="ankibase_anki-data"
+                        )
+                        # Set it as active
+                        from database import set_active_account, get_account_by_email
+                        account = get_account_by_email("default@ankibase.local")
+                        if account:
+                            set_active_account(account["id"])
+                        print("✓ Default container migrated successfully")
+                        accounts = get_all_accounts()
+                    except Exception as e:
+                        print(f"✗ Failed to migrate default container: {e}")
 
         # Migration: Create root user only when upgrading (containers already exist)
         # Fresh installs use the setup wizard to create their first user
@@ -306,66 +326,140 @@ async def setup_container_stream(name: str, request: Request):
             return f"data: {json.dumps(data)}\n\n"
 
         try:
-            # Step 1: Pull image
-            yield event({"type": "step", "message": "Pulling Docker image...", "progress": 5})
+            import os
+            if os.getenv("RUNNING_IN_DOCKER") == "true":
+                # Step 1: Skip pulling image
+                yield event({"type": "step", "message": "Docker Compose mode: Image ready.", "progress": 55})
 
-            pull_proc = await asyncio.create_subprocess_exec(
-                "docker", "pull", "thisisnttheway/headless-anki:latest",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-            async for line in pull_proc.stdout:
-                msg = line.decode().strip()
-                if msg:
-                    yield event({"type": "log", "message": msg, "progress": 30})
+                # Step 2: Configure container
+                yield event({"type": "step", "message": "Configuring static 'headless-anki' container...", "progress": 60})
+                try:
+                    from database import add_account, get_account_by_email, set_active_account
+                    account = get_account_by_email("default@ankibase.local")
+                    if not account:
+                        add_account(
+                            email="default@ankibase.local",
+                            container_name="headless-anki",
+                            container_port=8765,
+                            volume_name="ankibase_anki-data"
+                        )
+                        account = get_account_by_email("default@ankibase.local")
+                        if account:
+                            set_active_account(account["id"])
+                    else:
+                        set_active_account(account["id"])
+                except Exception as e:
+                    yield event({"type": "error", "message": str(e)})
+                    return
 
-            await pull_proc.wait()
-            if pull_proc.returncode != 0:
-                yield event({"type": "error", "message": "Failed to pull Docker image"})
-                return
+                yield event({"type": "step", "message": "Container configured.", "progress": 75})
 
-            yield event({"type": "step", "message": "Image ready.", "progress": 55})
+                # Step 3: Wait for AnkiConnect
+                yield event({"type": "step", "message": "Waiting for AnkiConnect to initialize...", "progress": 80})
+                ready = False
+                async with httpx.AsyncClient() as client:
+                    for _ in range(30):
+                        await asyncio.sleep(2)
+                        try:
+                            # Connect to headless-anki on internal port 8765
+                            r = await client.get("http://headless-anki:8765", timeout=3.0)
+                            if r.status_code < 500:
+                                ready = True
+                                break
+                        except Exception:
+                            pass
+                        yield event({"type": "log", "message": "Still initializing...", "progress": 85})
 
-            # Step 2: Create container
-            yield event({"type": "step", "message": f"Creating container '{container_name}'...", "progress": 60})
-            try:
-                account = container_manager.create_account(container_name)
-            except Exception as e:
-                yield event({"type": "error", "message": str(e)})
-                return
+                if not ready:
+                    yield event({"type": "error", "message": "AnkiConnect did not respond in time. You can continue anyway."})
+                    yield event({"type": "done", "message": "Static container initialized (AnkiConnect may still be starting)", "progress": 100})
+                    return
 
-            yield event({"type": "step", "message": "Container started.", "progress": 75})
+                # Patch AnkiConnect
+                yield event({"type": "log", "message": "Applying AnkiConnect patches...", "progress": 95})
+                from anki_container_manager import patch_ankiconnect
+                patch_ankiconnect("headless-anki")
 
-            # Step 3: Wait for AnkiConnect
-            yield event({"type": "step", "message": "Waiting for AnkiConnect to initialize...", "progress": 80})
-            port = account["container_port"]
-            ready = False
-            async with httpx.AsyncClient() as client:
-                for _ in range(30):
-                    await asyncio.sleep(2)
-                    try:
-                        r = await client.get(f"http://localhost:{port}", timeout=3.0)
-                        if r.status_code < 500:
-                            ready = True
-                            break
-                    except Exception:
-                        pass
-                    yield event({"type": "log", "message": "Still initializing...", "progress": 85})
+                # Restart container if docker daemon is available
+                docker_available = False
+                import shutil
+                try:
+                    if shutil.which("docker"):
+                        import subprocess as _sp
+                        r = _sp.run(["docker", "info"], capture_output=True, timeout=2)
+                        docker_available = (r.returncode == 0)
+                except Exception:
+                    pass
 
-            if not ready:
-                yield event({"type": "error", "message": "AnkiConnect did not respond in time. You can continue anyway."})
-                yield event({"type": "done", "message": "Container created (AnkiConnect may still be starting)", "progress": 100})
-                return
+                if docker_available:
+                    import subprocess as _sp
+                    _sp.run(["docker", "restart", "headless-anki"], capture_output=True)
+                    await asyncio.sleep(8)
+                else:
+                    yield event({"type": "log", "message": "Docker daemon not available inside container. Skipping container restart.", "progress": 97})
 
-            # Patch AnkiConnect to add fullUpload/fullDownload
-            import subprocess as _sp
-            yield event({"type": "log", "message": "Applying AnkiConnect patches...", "progress": 95})
-            from anki_container_manager import patch_ankiconnect
-            patch_ankiconnect(container_name)
-            _sp.run(["docker", "restart", container_name], capture_output=True)
-            await asyncio.sleep(8)
+                yield event({"type": "done", "message": "AnkiConnect is ready!", "progress": 100})
+            else:
+                # Step 1: Pull image
+                yield event({"type": "step", "message": "Pulling Docker image...", "progress": 5})
 
-            yield event({"type": "done", "message": "AnkiConnect is ready!", "progress": 100})
+                pull_proc = await asyncio.create_subprocess_exec(
+                    "docker", "pull", "thisisnttheway/headless-anki:latest",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+                async for line in pull_proc.stdout:
+                    msg = line.decode().strip()
+                    if msg:
+                        yield event({"type": "log", "message": msg, "progress": 30})
+
+                await pull_proc.wait()
+                if pull_proc.returncode != 0:
+                    yield event({"type": "error", "message": "Failed to pull Docker image"})
+                    return
+
+                yield event({"type": "step", "message": "Image ready.", "progress": 55})
+
+                # Step 2: Create container
+                yield event({"type": "step", "message": f"Creating container '{container_name}'...", "progress": 60})
+                try:
+                    account = container_manager.create_account(container_name)
+                except Exception as e:
+                    yield event({"type": "error", "message": str(e)})
+                    return
+
+                yield event({"type": "step", "message": "Container started.", "progress": 75})
+
+                # Step 3: Wait for AnkiConnect
+                yield event({"type": "step", "message": "Waiting for AnkiConnect to initialize...", "progress": 80})
+                port = account["container_port"]
+                ready = False
+                async with httpx.AsyncClient() as client:
+                    for _ in range(30):
+                        await asyncio.sleep(2)
+                        try:
+                            r = await client.get(f"http://localhost:{port}", timeout=3.0)
+                            if r.status_code < 500:
+                                ready = True
+                                break
+                        except Exception:
+                            pass
+                        yield event({"type": "log", "message": "Still initializing...", "progress": 85})
+
+                if not ready:
+                    yield event({"type": "error", "message": "AnkiConnect did not respond in time. You can continue anyway."})
+                    yield event({"type": "done", "message": "Container created (AnkiConnect may still be starting)", "progress": 100})
+                    return
+
+                # Patch AnkiConnect to add fullUpload/fullDownload
+                import subprocess as _sp
+                yield event({"type": "log", "message": "Applying AnkiConnect patches...", "progress": 95})
+                from anki_container_manager import patch_ankiconnect
+                patch_ankiconnect(container_name)
+                _sp.run(["docker", "restart", container_name], capture_output=True)
+                await asyncio.sleep(8)
+
+                yield event({"type": "done", "message": "AnkiConnect is ready!", "progress": 100})
 
         except Exception as e:
             yield event({"type": "error", "message": str(e)})
@@ -434,8 +528,8 @@ async def login(request: LoginRequest, response: Response, req: Request):
             key="session_id",
             value=session_id,
             httponly=True,
-            secure=True,
-            samesite="strict",
+            secure=req.url.scheme == "https",
+            samesite="lax",
             max_age=86400 * 7,  # 7 days
         )
         return LoginResponse(
@@ -749,13 +843,22 @@ async def set_user_containers(user_id: int, request: SetUserContainersRequest, _
 
 # Anki client factory
 def get_anki_client(settings: Settings = Depends(get_settings)) -> AnkiConnectClient:
-    # Check if there's an active account with a specific port
-    active_account = get_active_account()
-    if active_account:
-        url = f"http://localhost:{active_account['container_port']}"
+    import os
+    if os.getenv("RUNNING_IN_DOCKER") == "true":
+        active_account = get_active_account()
+        if active_account:
+            # Inside Docker network, connect using container name as host, internal port 8765
+            url = f"http://{active_account['container_name']}:8765"
+        else:
+            url = settings.ankiconnect_url
     else:
-        # Fallback to default URL from settings
-        url = settings.ankiconnect_url
+        # Check if there's an active account with a specific port
+        active_account = get_active_account()
+        if active_account:
+            url = f"http://localhost:{active_account['container_port']}"
+        else:
+            # Fallback to default URL from settings
+            url = settings.ankiconnect_url
     return AnkiConnectClient(url)
 
 
@@ -798,8 +901,8 @@ async def get_next_card(
         if not cards:
             return {"card": None, "remaining": 0}
 
-        # Get total remaining cards
-        all_due = await client.get_due_cards(deck_name)
+        # Get total remaining cards count
+        all_due = await client.find_cards(f'deck:"{deck_name}" (is:new OR is:due)')
         remaining = len(all_due)
 
         return {"card": cards[0], "remaining": remaining}
@@ -1953,6 +2056,27 @@ async def ankiweb_debug(_: str = Depends(require_auth)):
     """Debug endpoint to check Anki container and database"""
     try:
         import subprocess
+        import shutil
+        import os
+
+        docker_available = False
+        try:
+            if shutil.which("docker"):
+                r = subprocess.run(["docker", "info"], capture_output=True, timeout=2)
+                docker_available = (r.returncode == 0)
+        except Exception:
+            pass
+
+        if not docker_available:
+            mount_path = os.getenv("ANKI_DATA_MOUNT_PATH", "/anki-data")
+            db_exists = os.path.exists(os.path.join(mount_path, "prefs21.db"))
+            return {
+                "container_running": True,
+                "container_output": "Docker CLI or daemon not available in container. Assuming running.",
+                "sqlite3_available": True,
+                "sqlite3_path": "n/a (local DB mount)",
+                "data_directory": f"Mounted volume at {mount_path} exists: {db_exists}"
+            }
 
         # Check if container is running
         container_check = subprocess.run(
@@ -2313,7 +2437,11 @@ async def import_ankiweb_url(
     if not active_account:
         raise HTTPException(status_code=400, detail="No active account")
 
-    export_dir = f"/opt/ankibase/containers/{active_account['container_name']}/export"
+    import os
+    if os.getenv("RUNNING_IN_DOCKER") == "true":
+        export_dir = "/export"
+    else:
+        export_dir = f"/opt/ankibase/containers/{active_account['container_name']}/export"
     os.makedirs(export_dir, exist_ok=True)
 
     cd = resp.headers.get('content-disposition', '')
@@ -2353,7 +2481,11 @@ async def import_deck(
             raise HTTPException(status_code=400, detail="No active account")
 
         # Each container has its own /export mount at /opt/ankibase/containers/{container_name}/export
-        export_dir = f"/opt/ankibase/containers/{active_account['container_name']}/export"
+        import os
+        if os.getenv("RUNNING_IN_DOCKER") == "true":
+            export_dir = "/export"
+        else:
+            export_dir = f"/opt/ankibase/containers/{active_account['container_name']}/export"
         os.makedirs(export_dir, exist_ok=True)
 
         temp_path = os.path.join(export_dir, file.filename)

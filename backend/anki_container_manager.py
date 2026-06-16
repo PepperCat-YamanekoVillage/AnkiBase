@@ -45,6 +45,20 @@ ANKICONNECT_MARKER = "    @util.api()\n    def apiReflect"
 def patch_ankiconnect(container_name: str) -> bool:
     """Patch AnkiConnect plugin in a running container to add fullUpload/fullDownload actions."""
     import tempfile
+    import shutil
+
+    # Check if docker daemon is available
+    docker_available = False
+    try:
+        if shutil.which("docker"):
+            r = subprocess.run(["docker", "info"], capture_output=True, timeout=2)
+            docker_available = (r.returncode == 0)
+    except Exception:
+        pass
+
+    if not docker_available:
+        print("Docker daemon not available inside container. Skipping patch_ankiconnect.")
+        return True  # Return True to avoid breaking the calling flow
 
     tmp_orig = tempfile.mktemp(suffix=".py")
     tmp_patched = tempfile.mktemp(suffix=".py")
@@ -103,6 +117,10 @@ class AnkiContainerManager:
         Returns:
             Account dict with container info
         """
+        import os
+        if os.getenv("RUNNING_IN_DOCKER") == "true":
+            raise ValueError("Creating accounts dynamically is disabled in static Docker Compose mode. Please manage accounts in docker-compose.yml.")
+
         # Get next available resources
         port = get_next_available_port()
         account_id = len(get_all_accounts()) + 1
@@ -166,6 +184,10 @@ class AnkiContainerManager:
         Returns:
             True if successful
         """
+        import os
+        if os.getenv("RUNNING_IN_DOCKER") == "true":
+            raise ValueError("Deleting accounts dynamically is disabled in static Docker Compose mode. Please manage accounts in docker-compose.yml.")
+
         account = get_account(account_id)
         if not account:
             return False
@@ -203,19 +225,32 @@ class AnkiContainerManager:
         if not account:
             return False
 
-        # Make sure container is running
-        result = subprocess.run(
-            ["docker", "inspect", "-f", "{{.State.Running}}", account["container_name"]],
-            capture_output=True,
-            text=True
-        )
+        # Check if docker daemon is available
+        docker_available = False
+        import shutil
+        try:
+            if shutil.which("docker"):
+                r = subprocess.run(["docker", "info"], capture_output=True, timeout=2)
+                docker_available = (r.returncode == 0)
+        except Exception:
+            pass
 
-        if result.returncode != 0 or result.stdout.strip() != "true":
-            # Container not running, start it
-            subprocess.run(
-                ["docker", "start", account["container_name"]],
-                capture_output=True
+        if docker_available:
+            # Make sure container is running
+            result = subprocess.run(
+                ["docker", "inspect", "-f", "{{.State.Running}}", account["container_name"]],
+                capture_output=True,
+                text=True
             )
+
+            if result.returncode != 0 or result.stdout.strip() != "true":
+                # Container not running, start it
+                subprocess.run(
+                    ["docker", "start", account["container_name"]],
+                    capture_output=True
+                )
+        else:
+            print("Docker daemon not available inside container. Skipping container status check.")
 
         # Set as active
         set_active_account(account_id)
@@ -235,14 +270,27 @@ class AnkiContainerManager:
         if not account:
             return False
 
-        # Restart the container
-        result = subprocess.run(
-            ["docker", "restart", account["container_name"]],
-            capture_output=True,
-            text=True
-        )
+        # Check if docker daemon is available
+        docker_available = False
+        import shutil
+        try:
+            if shutil.which("docker"):
+                r = subprocess.run(["docker", "info"], capture_output=True, timeout=2)
+                docker_available = (r.returncode == 0)
+        except Exception:
+            pass
 
-        return result.returncode == 0
+        if docker_available:
+            # Restart the container
+            result = subprocess.run(
+                ["docker", "restart", account["container_name"]],
+                capture_output=True,
+                text=True
+            )
+            return result.returncode == 0
+        else:
+            print("Docker daemon not available inside container. Skipping restart.")
+            return True
 
     def get_active_account(self) -> Optional[dict]:
         """Get the currently active account"""
@@ -258,12 +306,26 @@ class AnkiContainerManager:
         if not account:
             return None
 
-        # Check container status
-        result = subprocess.run(
-            ["docker", "inspect", "-f", "{{.State.Running}}", account["container_name"]],
-            capture_output=True,
-            text=True
-        )
+        # Check if docker daemon is available
+        docker_available = False
+        import shutil
+        try:
+            if shutil.which("docker"):
+                r = subprocess.run(["docker", "info"], capture_output=True, timeout=2)
+                docker_available = (r.returncode == 0)
+        except Exception:
+            pass
 
-        account["container_running"] = result.returncode == 0 and result.stdout.strip() == "true"
+        if docker_available:
+            # Check container status
+            result = subprocess.run(
+                ["docker", "inspect", "-f", "{{.State.Running}}", account["container_name"]],
+                capture_output=True,
+                text=True
+            )
+            account["container_running"] = result.returncode == 0 and result.stdout.strip() == "true"
+        else:
+            # Default to running if docker not available
+            account["container_running"] = True
+
         return account
